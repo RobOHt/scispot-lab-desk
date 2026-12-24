@@ -98,6 +98,7 @@ input[type='text'], input[type='search'], select {
 
 .card { border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-top: 12px; }
 .card.ask { border-color: #e6c98f; background: var(--ask-wash); }
+.card.done { padding: 10px 16px; background: var(--wash); }
 .card ul { margin-top: 8px; }
 .card li + li { margin-top: 4px; }
 .problem { color: var(--bad); }

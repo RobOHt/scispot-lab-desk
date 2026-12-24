@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react'
 import { api, ApiError, type Import, type Problem, type State, type Waiting } from '@/lib/api'
 import { makeMessyFiles, type MessyFile } from '@/lib/messy'
+import { progress } from '@/lib/progress'
 import { Preview } from './Preview'
 import { Questions } from './Questions'
 
@@ -236,25 +237,35 @@ function ImportCard({ item, state, act }: { item: Import; state: State; act: Act
   }
   const open = item.problems?.filter((p) => p.options?.length && p.chosen === undefined) ?? []
   const settled = item.problems?.filter((p) => !open.includes(p)) ?? []
+  const { done, text } = progress(item, state.waiting)
   const asked = (item.askColumns?.length ?? 0) + (item.askWords?.length ?? 0) > 0
+  const list = (
+    <ul>
+      {settled.map((p) =>
+        p.options?.length
+          ? <li key={p.line}><b>{p.rowId}</b>: {p.chosen ? (p.options.length > 1 ? `you chose line ${p.chosen}.` : 'you kept the rest of the line.') : 'you left it out.'}</li>
+          : <li key={p.line}>Line {p.line}{p.rowId && ` (${p.rowId})`} was left out. {p.problem}</li>,
+      )}
+    </ul>
+  )
+  if (done) {
+    return (
+      <div className="card done">
+        <div className="bar"><span><b>{who}</b> <span className="soft">{text}</span></span>{remove}</div>
+        {settled.length > 0 && <details className="small"><summary>Notes on {count(settled.length, 'line')}</summary>{list}</details>}
+      </div>
+    )
+  }
   return (
     <div className="card">
       <div className="bar"><b>{who}</b>{remove}</div>
       {!asked && (item.learned ?? 0) > 0 && <p><b>No questions this time.</b> It remembered what you said about this machine, so the AI wasn&rsquo;t needed.</p>}
       <p>
-        {count(item.suggested ?? 0, 'suggestion')} from this file, listed below.
+        {text}
         {(item.unchanged ?? 0) > 0 && ` ${count(item.unchanged!, 'line')} already matched your records.`}
       </p>
       {open.map((p) => <Choice key={p.line} item={item} problem={p} columns={state.columns} act={act} />)}
-      {settled.length > 0 && (
-        <ul>
-          {settled.map((p) =>
-            p.options?.length
-              ? <li key={p.line}><b>{p.rowId}</b>: {p.chosen ? (p.options.length > 1 ? `you chose line ${p.chosen}.` : 'you kept the rest of the line.') : 'you left it out.'}</li>
-              : <li key={p.line}><span className="problem">Line {p.line} was left out{p.rowId && ` (${p.rowId})`}.</span> {p.problem}</li>,
-          )}
-        </ul>
-      )}
+      {settled.length > 0 && list}
     </div>
   )
 }
