@@ -61,6 +61,14 @@ def test_a_message_that_keeps_failing_is_set_aside(rabbit):
         assert json.loads(ch.basic_get("files.failed", auto_ack=True)[2])["key"] == "bad"
 
 
+def test_set_aside_messages_can_go_back_in_line(rabbit):
+    mq.send("index.failed", [{"rowId": "a", "tries": 5}, {"rowId": "b", "tries": 5}])
+    assert mq.try_failed_again("index") == 2
+    assert mq.waiting()["index.failed"] == 0
+    with mq.connect() as c:
+        assert json.loads(c.channel().basic_get("index", auto_ack=True)[2]) == {"rowId": "a", "tries": 0}
+
+
 def test_a_failed_message_comes_back_by_itself(rabbit):
     # Same path, but this one message carries a shorter wait than the queue's 20 seconds.
     with mq.connect() as c:

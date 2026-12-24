@@ -18,12 +18,12 @@ import boto3
 from boto3.dynamodb.types import TypeDeserializer
 from lab import ai, mq, search
 from lab.api import handle
-from lab.parse import make_plan, read_rows, read_table, simple
+from lab.parse import make_plan, read_rows, read_table, simple, split_unit
 from lab.sheet import SHEETS, Invalid
 from lab.store import Store, now
 
 MAX_BYTES = 1_000_000
-AI_PER_LAB, AI_PER_DAY = 30, 200
+AI_PER_LAB, AI_PER_DAY = 12, 300
 CHOICES = {column.name for column in SHEETS["samples"] if column.type == "CHOICE"}
 store = cache(Store)
 s3 = cache(lambda: boto3.client("s3"))
@@ -155,7 +155,10 @@ def questions(lab: str, table, plan) -> dict:
     columns = []
     for header in plan.ask_columns:
         guess, why = said["columns"].get(header, (None, ""))
-        columns.append({"header": header, "examples": table.values(header)[:3], "guess": guess, "why": why})
+        columns.append(
+            {"header": header, "examples": table.values(header)[:3], "guess": guess, "why": why}
+            | {"unit": split_unit(header)[1]}
+        )
     # If the AI thinks a new column holds one of our lists, ask about its words now too, not in a second round.
     pairs = list(plan.ask_words)
     for header, (column, _) in said["columns"].items():
@@ -165,7 +168,12 @@ def questions(lab: str, table, plan) -> dict:
     words = []
     for column, word in pairs:
         words.append({"column": column, "word": word, "guess": said["words"].get((column, simple(word)))})
-    return {"askColumns": columns, "askWords": words, "ai": status, "headers": table.headers}
+    return {
+        "known": sorted({c for c in plan.columns.values() if c}),
+        "askColumns": columns,
+        "askWords": words,
+        "ai": status,
+    }
 
 
 def on_row(event, _context):
@@ -190,6 +198,12 @@ def on_index(event, _context):
     mq.work(
         "index", _messages(event), lambda row: (search.remove if row.get("removed") else search.save)(row)
     )
+
+
+def sweep(_event, _context):
+    """Every 10 minutes. Saving to search twice is harmless, so search always catches up after an outage."""
+    if moved := mq.try_failed_again("index"):
+        say("search_retried", count=moved)
 
 
 def api(event, _context):

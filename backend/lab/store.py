@@ -78,7 +78,7 @@ class Store:
     def row(self, lab: str, sheet: str, row_id: str) -> dict | None:
         return self._get(f"LAB#{lab}#SHEET#{sheet}", f"ROW#{row_id}")
 
-    def rows(self, lab: str, sheet: str, limit: int = 500) -> list[dict]:
+    def rows(self, lab: str, sheet: str, limit: int = 20_000) -> list[dict]:
         return self._all(f"LAB#{lab}#SHEET#{sheet}", "ROW#", limit)
 
     def change(self, lab: str, change_id: str) -> dict:
@@ -154,8 +154,9 @@ class Store:
         row_id = clean_row_id(row_id)
         current = self.row(lab, sheet, row_id)
         after = clean_fields(sheet, fields, partial=current is not None)
-        if current:
-            after = {name: value for name, value in after.items() if current["fields"].get(name, "") != value}
+        # A blank only says that this file doesn't know. It must never erase what another file did know.
+        old = current["fields"] if current else {}
+        after = {name: value for name, value in after.items() if value and old.get(name, "") != value}
         if not after:
             return None
         change_id = hashlib.sha256(key.encode()).hexdigest()[:24] if key else uuid.uuid4().hex[:24]
@@ -273,7 +274,9 @@ class Store:
             ExpressionAttributeValues={f":{i}": value for i, value in enumerate(values.values())},
         )
 
-    def teach(self, lab: str, fingerprint: str, *, name: str, columns: dict, words: dict, by: str) -> None:
+    def teach(
+        self, lab: str, fingerprint: str, *, name: str, columns: dict, units: dict, words: dict, by: str
+    ) -> None:
         """Remembers a person's answers for the next file from this machine."""
         for _ in range(5):
             known = self.machine(lab, fingerprint)
@@ -287,6 +290,7 @@ class Store:
                 "id": fingerprint,
                 "name": name,
                 "columns": {**old["columns"], **columns},
+                "units": {**old.get("units", {}), **units},
                 "words": merged,
                 "version": int(old["version"]) + 1,
                 "by": by,

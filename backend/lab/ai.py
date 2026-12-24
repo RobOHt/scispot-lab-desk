@@ -13,8 +13,8 @@ from functools import cache
 
 import boto3
 
-from .parse import ID, Table, simple, unit_factor
-from .sheet import SHEETS, Invalid
+from .parse import ID, UNITS, Table, simple, split_unit
+from .sheet import SHEETS
 
 MODEL = "anthropic/claude-haiku-5.5"
 MEANING = {
@@ -128,10 +128,8 @@ def suggest(table: Table, ask_columns: list[str], ask_words: list[tuple[str, str
             or (column and (column not in MEANING or column in used))
         ):
             continue
-        try:
-            unit_factor(header, column)
-        except Invalid:
-            continue
+        if column in UNITS and split_unit(header)[1] not in (None, *UNITS[column]):
+            continue  # a unit we can't convert
         used.add(column)
         columns[header] = (column, item["why"][:120])
     for item in said["words"]:

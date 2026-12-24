@@ -109,6 +109,21 @@ def work(queue: str, messages: list[dict], do, give_up=None) -> None:
                 give_up(message)
 
 
+def try_failed_again(queue: str) -> int:
+    """Puts set aside messages back in line, for when the thing that broke works again."""
+    moved = 0
+    with connect() as connection:
+        channel = connection.channel()
+        for _ in range(channel.queue_declare(f"{queue}.failed", passive=True).method.message_count):
+            method, _, body = channel.basic_get(f"{queue}.failed")
+            if method is None:
+                break
+            send(queue, [{**json.loads(body), "tries": 0}])
+            channel.basic_ack(method.delivery_tag)  # only after the copy is safe
+            moved += 1
+    return moved
+
+
 def waiting() -> dict[str, int]:
     with connect() as connection:
         channel = connection.channel()

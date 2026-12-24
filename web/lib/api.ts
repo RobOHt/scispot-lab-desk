@@ -16,7 +16,7 @@ export interface Waiting {
   before: Record<string, string>
   after: Record<string, string>
 }
-export interface ColumnQuestion { header: string; examples: string[]; guess: string | null; why: string }
+export interface ColumnQuestion { header: string; examples: string[]; guess: string | null; why: string; unit: string | null }
 export interface WordQuestion { column: string; word: string; guess: string | null }
 export interface Import {
   id: string
@@ -33,11 +33,12 @@ export interface Import {
   unchanged?: number
   learned?: number
 }
-export interface Machine { id: string; name: string; columns: Record<string, string>; words: Record<string, Record<string, string>> }
+export interface Machine { id: string; name: string; columns: Record<string, string>; units: Record<string, string>; words: Record<string, Record<string, string>> }
 export interface State {
   name: string
   columns: string[]
   choices: Record<string, string[]>
+  units: Record<string, string[]>
   rows: Row[]
   waiting: Waiting[]
   imports: Import[]
@@ -72,17 +73,18 @@ export const api = {
   leave: () => call('/leave', {}),
   decide: (approve: boolean, items: { id: string; seen: number }[]) =>
     call<{ done: number; blocked: { id: string; error: string }[] }>('/changes', { approve, items }),
-  answer: (id: string, columns: Record<string, string>, words: { column: string; word: string; choice: string | null }[]) =>
-    call(`/files/${id}/answers`, { columns, words }),
+  answer: (id: string, columns: Record<string, string>, units: Record<string, string>, words: { column: string; word: string; choice: string | null }[]) =>
+    call(`/files/${id}/answers`, { columns, units, words }),
   dismiss: (id: string) => call(`/files/${id}/dismiss`, {}),
   forget: (id: string) => call(`/machines/${id}/forget`, {}),
   search: (words: string) => call<{ rowIds: string[] }>(`/search?q=${encodeURIComponent(words)}`),
   async upload(name: string, file: Blob) {
-    const { form } = await call<{ id: string; form: { url: string; fields: Record<string, string> } }>('/files', { name })
+    const { id, form } = await call<{ id: string; form: { url: string; fields: Record<string, string> } }>('/files', { name })
     const body = new FormData()
     for (const [key, value] of Object.entries(form.fields)) body.append(key, value)
     body.append('file', file)
     const answer = await fetch(form.url, { method: 'POST', body }).catch(() => null)
+    if (!answer?.ok) await call(`/files/${id}/dismiss`, {}).catch(() => null)
     if (!answer?.ok) throw new ApiError(answer?.status ?? 0, "The file didn't upload. Please try again")
   },
 }

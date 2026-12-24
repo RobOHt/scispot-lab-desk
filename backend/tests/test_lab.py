@@ -2,12 +2,13 @@ import base64
 import json
 import random
 import threading
+from datetime import timedelta
 from decimal import Decimal
 
 import boto3
 import handlers
 import pytest
-from lab import ai, mq
+from lab import ai, api, mq
 from lab.parse import (
     day_first,
     make_plan,
@@ -29,7 +30,7 @@ GOOD = {"Name": "Tube 1", "Type": "Blood", "Status": "Received"}
 def store(monkeypatch):
     for key, value in {
         "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_DEFAULT_REGION": "us-east-1",
-        "TABLE": "lab", "BUCKET": "files",
+        "SITE_SECRET": "s", "TABLE": "lab", "BUCKET": "files",
     }.items():  # fmt: skip
         monkeypatch.setenv(key, value)
     handlers.store.cache_clear()
@@ -305,7 +306,7 @@ def lab(store, monkeypatch):
 
     def call(method, path, body=None, headers=None, query=None):
         answer = handlers.api({
-            "requestContext": {"http": {"method": method}}, "rawPath": path, "headers": headers or {"x-lab": "1"},
+            "requestContext": {"http": {"method": method}}, "rawPath": path, "headers": {"x-from-site": "s", "x-forwarded-for": f"9.9.9.9, {call.ip}, 5.5.5.5", **(headers or {"x-lab": "1"})},
             "cookies": [cookie["is"]] if cookie else [], "body": json.dumps(body or {}), "queryStringParameters": query,
         }, None)  # fmt: skip
         if answer.get("cookies"):
@@ -319,7 +320,7 @@ def lab(store, monkeypatch):
         handlers.on_files(files_event(made["form"]["fields"]["key"]), None)
         return made["id"]
 
-    call.drop = drop
+    call.drop, call.ip = drop, "1.2.3.4"
     return call
 
 
@@ -451,3 +452,118 @@ def test_real_threads_only_one_approval_wins(store):
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert sorted(results) == ["blocked"] * 7 + ["won"]
+
+
+# Everything below was found by a reviewer trying to break it.
+
+
+@pytest.mark.parametrize("header", [
+    "Conc pg/uL/min", "Conc mM", "Concentration nM", "conc (%)", "Conc cells/uL", "Conc [mg/mL] or ug/mL", "conc_ppm",
+])  # fmt: skip
+def test_an_unknown_unit_is_never_read_as_ours(header):
+    assert split_unit(header)[1] == "?"
+    with pytest.raises(Invalid):
+        unit_factor(header, "Concentration mg/mL")
+
+
+def test_units_are_found_anywhere_in_the_name():
+    assert unit_factor("uL Volume", "Amount mL") == Decimal("0.001")
+    assert unit_factor("Volume [uL] corrected", "Amount mL") == Decimal("0.001")
+    assert (
+        read_number("500", "Concentration mg/mL", unit_factor("Conc pg/mL", "Concentration mg/mL"))
+        == "0.0000005"
+    )
+    with pytest.raises(Invalid, match="Choose the unit"):
+        unit_factor("Volume", "Amount mL")
+
+
+def test_a_missing_unit_is_asked_and_remembered(lab):
+    lab("POST", "/api/start", {"name": "Mia"})
+    file_id = lab.drop(b"Sample ID,Name,Type,Status,Volume\nN-1,a,Blood,Received,250\n")
+    answers = {"columns": {"Volume": "Amount mL"}, "words": []}
+    status, body = lab("POST", f"/api/files/{file_id}/answers", answers)
+    assert status == 422 and "Choose the unit" in body["error"]
+    assert lab("POST", f"/api/files/{file_id}/answers", answers | {"units": {"Volume": "ul"}})[0] == 200
+    assert lab("GET", "/api/state")[1]["waiting"][0]["after"]["Amount mL"] == "0.25"
+
+
+def test_a_blank_never_erases_what_another_file_knew(store):
+    one = store.propose("a", "samples", "N-1", {**GOOD, "Amount mL": "2.5"}, by="A", source="a")
+    two = store.propose("a", "samples", "N-1", {**GOOD, "Status": "Accepted"}, by="B", source="b")
+    store.decide("a", one["id"], approve=True, by="Mia")
+    assert store.waiting("a")[0]["after"] == {"Status": "Accepted"}
+    store.decide("a", two["id"], approve=True, by="Mia", seen=1)
+    assert store.row("a", "samples", "N-1")["fields"]["Amount mL"] == "2.5"
+
+
+def test_two_machines_with_the_same_columns_are_kept_apart():
+    body = "\nSpecimen,Volume\nS-1,250\n"
+    assert table_of("Instrument: Alpha" + body).fingerprint != table_of("Instrument: Beta" + body).fingerprint
+
+
+@pytest.mark.parametrize("tail", ['S-2,b,"A2\nS-3,c,A3\nS-4,d,A4\n', 'S-2,b,"A2\nS-3,c,A3"\nS-4,d,A4\n'])
+def test_an_open_quote_never_swallows_lines(tail):
+    with pytest.raises(Invalid, match="quote"):
+        table_of("Sample ID,Name,Freezer\nS-1,a,A1\n" + tail)
+
+
+def test_common_exports_from_other_programs():
+    padded = table_of("Instrument: QX,,,\nRun,7,,\nSample ID,Name,Type,Status\nS-1,a,Blood,Received\n")
+    assert padded.machine == "QX" and padded.headers[0] == "Sample ID"
+    old_windows = read_table("Sample ID,Name,Vol (µL)\nS-1,a,5\n".encode("cp1252"))
+    assert unit_factor(old_windows.headers[2], "Amount mL") == Decimal("0.001")
+    assert read_table("Sample ID,Name\nS-1,a\n".encode("utf-16")).headers == ["Sample ID", "Name"]
+    assert table_of("Sample ID,Name,\nS-1,a,\nS-2,b,\n").headers == ["Sample ID", "Name"]
+    assert table_of("Sample ID,Name\nS-1,a,\nS-2,b,\n").headers == ["Sample ID", "Name"]
+    rows, problems = parse("Sample ID,Collected\nS-1,04/25/2026 10:00\nS-2,04/03/2026 11:00\n")
+    assert problems == [] and rows[1]["fields"]["Collected"] == "2026-04-03"
+
+
+@pytest.mark.parametrize("text", [
+    "Sample ID,Name,Type\nS-1,a,Blood,oops\nS-2,b,Blood,oops\nS-3,c,Blood,oops\n",
+    "Sample ID,Name,,Status\nS-1,a,Blood,Received\nS-2,b,Blood,Received\n",
+])  # fmt: skip
+def test_a_data_line_is_never_taken_for_the_names(text):
+    with pytest.raises(Invalid):
+        table_of(text)
+
+
+def test_leaving_out_the_sample_id_teaches_nothing(lab):
+    lab("POST", "/api/start", {"name": "Mia"})
+    file_id = lab.drop(ODD)
+    columns = {**ANSWERS["columns"], "Specimen No.": ""}
+    status, body = lab("POST", f"/api/files/{file_id}/answers", {**ANSWERS, "columns": columns})
+    assert status == 422 and "Sample ID" in body["error"]
+    assert lab("GET", "/api/state")[1]["machines"] == []
+
+
+def test_a_file_that_never_arrives_does_not_hang(lab, monkeypatch):
+    lab("POST", "/api/start", {"name": "Mia"})
+    lab("POST", "/api/files", {"name": "lost.csv"})
+    assert lab("GET", "/api/state")[1]["imports"][0]["status"] == "reading"
+    monkeypatch.setattr(api, "STUCK_AFTER", timedelta(0))
+    assert "didn't arrive" in lab("GET", "/api/state")[1]["imports"][0]["problem"]
+
+
+def test_more_than_500_samples_still_work(store):
+    with store.table.batch_writer() as batch:
+        for i in range(600):
+            key = {"pk": "LAB#a#SHEET#samples", "sk": f"ROW#Z-{i}"}
+            batch.put_item(Item=key | {"rowId": f"Z-{i}", "fields": GOOD, "version": 1})
+    assert len(store.rows("a", "samples")) == 600
+    store.propose("a", "samples", "Z-599", {"Status": "Accepted"}, by="A", source="b")
+    assert store.waiting("a")[0]["seen"] == 1
+
+
+def test_one_network_cannot_use_up_all_the_labs(lab):
+    for _ in range(api.LABS_PER_NETWORK):
+        assert lab("POST", "/api/start", {"name": "Bot"})[0] == 200
+    assert lab("POST", "/api/start", {"name": "Bot"})[0] == 429
+    lab.ip = "2001:db8::1"
+    assert lab("POST", "/api/start", {"name": "Satya"})[0] == 200
+
+
+def test_the_api_cannot_be_called_around_the_website(lab):
+    assert (
+        lab("POST", "/api/start", {"name": "Eve"}, headers={"x-lab": "1", "x-from-site": "guess"})[0] == 403
+    )

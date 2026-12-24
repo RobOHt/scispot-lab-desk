@@ -106,6 +106,7 @@ input[type='text'], input[type='search'], select {
 .quiz .theirs { overflow-wrap: anywhere; }
 .quiz .theirs b { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 2px 7px; }
 .quiz .missing select { border-color: var(--bad); }
+.quiz .unit { font-size: 15px; color: var(--ask); }
 .quiz h3 { margin-top: 8px; }
 
 .change { display: flex; align-items: center; gap: 16px; border-top: 1px solid var(--line); padding: 14px 0; }

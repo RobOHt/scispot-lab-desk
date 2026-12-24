@@ -25,6 +25,12 @@ resource "aws_s3_bucket_policy" "site" {
   })
 }
 
+# Proves to the API that a request came through CloudFront.
+resource "random_password" "site" {
+  length  = 40
+  special = false
+}
+
 resource "aws_apigatewayv2_api" "api" {
   name          = local.name
   protocol_type = "HTTP"
@@ -78,7 +84,11 @@ resource "aws_cloudfront_distribution" "site" {
     origin_access_control_id = aws_cloudfront_origin_access_control.site.id
   }
   origin {
-    origin_id   = "api"
+    origin_id = "api"
+    custom_header {
+      name  = "x-from-site"
+      value = random_password.site.result
+    }
     domain_name = replace(aws_apigatewayv2_api.api.api_endpoint, "https://", "")
     custom_origin_config {
       http_port              = 80

@@ -32,16 +32,18 @@ export function Lab() {
   const [used, setUsed] = useState<ReadonlySet<string>>(new Set())
   const [preview, setPreview] = useState<MessyFile | null>(null)
   const asked = useRef(0)
+  const shown = useRef(0)
 
   const refresh = useCallback(async () => {
     const mine = ++asked.current
     try {
       const next = await api.state()
-      if (mine !== asked.current) return // a newer answer is on its way
+      if (mine < shown.current) return // a newer answer is already on screen
+      shown.current = mine
       setState(next)
       setFiles((now) => (now.length > 0 ? now : newFiles(next)))
     } catch (error) {
-      if (mine !== asked.current) return
+      if (mine < shown.current) return
       if (error instanceof ApiError && error.status === 401) setState('out')
       else setMessage((error as Error).message)
     }
@@ -49,12 +51,19 @@ export function Lab() {
 
   const reading = typeof state === 'object' && state.imports.some((item) => item.status === 'reading')
   useEffect(() => {
-    void refresh()
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout>
+    // The next look starts only after the last one is done, so a slow connection still gets there.
+    const loop = async () => {
+      if (document.visibilityState === 'visible') await refresh()
+      if (!stopped) timer = setTimeout(() => void loop(), reading ? 1200 : 10_000)
+    }
     const again = () => document.visibilityState === 'visible' && void refresh()
-    const timer = setInterval(again, reading ? 1200 : 10_000)
+    void loop()
     document.addEventListener('visibilitychange', again)
     return () => {
-      clearInterval(timer)
+      stopped = true
+      clearTimeout(timer)
       document.removeEventListener('visibilitychange', again)
     }
   }, [refresh, reading])
@@ -219,7 +228,7 @@ function ImportCard({ item, state, act }: { item: Import; state: State; act: Act
   const who = item.machine || item.name
   const remove = <button className="link small" onClick={() => void act(async () => { await api.dismiss(item.id) })} aria-label={`Hide ${item.name}`}>Hide</button>
   if (item.status === 'reading') {
-    return <div className="card"><b>{item.name}</b><p className="soft">Reading it. If it uses names we don&rsquo;t know, the AI looks at them too, which takes a few seconds.</p></div>
+    return <div className="card"><div className="bar"><b>{item.name}</b>{remove}</div><p className="soft">Reading it. If it uses names we don&rsquo;t know, the AI looks at them too, which takes a few seconds.</p></div>
   }
   if (item.status === 'questions') return <Questions item={item} state={state} act={act} remove={remove} />
   if (item.status === 'refused') {
@@ -295,6 +304,7 @@ function Samples({ state }: { state: State }) {
   const [words, setWords] = useState('')
   const [found, setFound] = useState<{ words: string; ids: ReadonlySet<string> } | null>(null)
   const [problem, setProblem] = useState('')
+  const [all, setAll] = useState(false)
   const wanted = words.trim()
   useEffect(() => {
     setProblem('')
@@ -322,7 +332,7 @@ function Samples({ state }: { state: State }) {
         <table>
           <thead><tr>{state.columns.map((name) => <th key={name}>{name}</th>)}<th>Last approved by</th></tr></thead>
           <tbody>
-            {rows.map((row) => (
+            {(all ? rows : rows.slice(0, 200)).map((row) => (
               <tr key={row.rowId} className={row.changedBy === 'Practice data' ? '' : 'fresh'}>
                 <td><b>{row.rowId}</b></td>
                 {fields.map((name) => <td key={name} className={/mL/.test(name) ? 'number' : ''}>{row.fields[name]}</td>)}
@@ -332,6 +342,7 @@ function Samples({ state }: { state: State }) {
           </tbody>
         </table>
       </div>
+      {!all && rows.length > 200 && <p style={{ marginTop: 12 }}>Showing 200 of {rows.length} samples. <button className="link" onClick={() => setAll(true)}>Show all</button></p>}
       {rows.length === 0 && <p className="soft" style={{ marginTop: 12 }}>No samples match &ldquo;{wanted}&rdquo;. A sample you just approved can take a few seconds to show up in search.</p>}
     </section>
   )
@@ -351,7 +362,7 @@ function Machines({ state, act }: { state: State; act: Act }) {
           <details>
             <summary>What it learned</summary>
             <ul>
-              {Object.entries(machine.columns).map(([theirs, ours]) => <li key={theirs}>&ldquo;{theirs}&rdquo; {ours ? <>means <b>{ours}</b></> : 'is left out'}</li>)}
+              {Object.entries(machine.columns).map(([theirs, ours]) => <li key={theirs}>&ldquo;{theirs}&rdquo; {ours ? <>means <b>{ours}</b>{machine.units[theirs] && ` in ${machine.units[theirs]}`}</> : 'is left out'}</li>)}
               {Object.entries(machine.words).flatMap(([column, words]) =>
                 Object.entries(words).map(([theirs, ours]) => <li key={`${column}-${theirs}`}>{column} &ldquo;{theirs}&rdquo; {ours ? <>means <b>{ours}</b></> : 'is unclear, so that line is left out'}</li>),
               )}

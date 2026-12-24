@@ -37,12 +37,13 @@ locals {
         "dynamodb:BatchWriteItem",
       ] },
     ] }
+    sweep    = { timeout = 60, allow = [local.secret_read] }
     on_index = { timeout = 60, allow = concat(local.mq_listen, [local.search_write]) }
   }
 }
 
 resource "aws_iam_role" "fn" {
-  for_each = toset(["set_up", "on_upload", "on_files", "on_row", "on_index", "api"])
+  for_each = toset(["set_up", "on_upload", "on_files", "on_row", "on_index", "api", "sweep"])
   name     = "${local.name}-${each.key}"
   assume_role_policy = jsonencode({
     Version   = "2012-10-17"
@@ -84,14 +85,14 @@ resource "aws_lambda_function" "fn" {
   filename         = data.archive_file.code.output_path
   source_code_hash = data.archive_file.code.output_base64sha256
   environment {
-    variables = {
+    variables = merge(each.key == "api" ? { SITE_SECRET = random_password.site.result } : {}, {
       TABLE      = aws_dynamodb_table.lab.name
       BUCKET     = aws_s3_bucket.files.id
       MQ_URL     = aws_mq_broker.rabbit.instances[0].endpoints[0]
       AI_KEY     = local.ai_key
       MQ_SECRET  = aws_secretsmanager_secret.mq.arn
       SEARCH_URL = "https://${aws_opensearch_domain.search.endpoint}"
-    }
+    })
   }
   depends_on = [aws_iam_role_policy.fn]
 }
@@ -139,6 +140,23 @@ resource "aws_lambda_event_source_mapping" "queue" {
     uri  = "/"
   }
   depends_on = [aws_lambda_invocation.set_up]
+}
+
+# After an outage, messages for search that ran out of tries go back in line.
+
+resource "aws_cloudwatch_event_rule" "sweep" {
+  name                = "${local.name}-sweep"
+  schedule_expression = "rate(10 minutes)"
+}
+resource "aws_cloudwatch_event_target" "sweep" {
+  rule = aws_cloudwatch_event_rule.sweep.name
+  arn  = aws_lambda_function.fn["sweep"].arn
+}
+resource "aws_lambda_permission" "sweep" {
+  function_name = aws_lambda_function.fn["sweep"].function_name
+  action        = "lambda:InvokeFunction"
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.sweep.arn
 }
 
 # A row changes in DynamoDB -> on_row

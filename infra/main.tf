@@ -160,11 +160,19 @@ resource "aws_opensearch_domain_policy" "search" {
   domain_name = aws_opensearch_domain.search.domain_name
   access_policies = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { AWS = [for f in ["set_up", "on_index", "api"] : aws_iam_role.fn[f].arn] }
-      Action    = ["es:ESHttpGet", "es:ESHttpPost", "es:ESHttpPut", "es:ESHttpDelete"]
-      Resource  = "${aws_opensearch_domain.search.arn}/*"
-    }]
+    Statement = [
+      {
+        Effect    = "Allow"
+        Principal = { AWS = [for f in ["set_up", "on_index"] : aws_iam_role.fn[f].arn] }
+        Action    = ["es:ESHttpGet", "es:ESHttpPut", "es:ESHttpDelete"]
+        Resource  = "${aws_opensearch_domain.search.arn}/*"
+      },
+      { # The Lambda the public can reach may search, and nothing else.
+        Effect    = "Allow"
+        Principal = { AWS = aws_iam_role.fn["api"].arn }
+        Action    = "es:ESHttpPost"
+        Resource  = "${aws_opensearch_domain.search.arn}/rows/_search"
+      },
+    ]
   })
 }
