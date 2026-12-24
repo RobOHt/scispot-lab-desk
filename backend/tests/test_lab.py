@@ -205,7 +205,7 @@ def test_reads_a_messy_machine_file():
         "Collected": "2026-12-01",
     }  # fmt: skip
     assert "Concentration mg/mL" not in rows[1]["fields"]
-    assert [p["line"] for p in problems] == [5, 7, 8, 9]
+    assert [p["line"] for p in problems] == [5, 7, 9]
 
 
 @pytest.mark.parametrize("header,want", [
@@ -567,3 +567,55 @@ def test_the_api_cannot_be_called_around_the_website(lab):
     assert (
         lab("POST", "/api/start", {"name": "Eve"}, headers={"x-lab": "1", "x-from-site": "guess"})[0] == 403
     )
+
+
+TWICE = b"""Sample ID,Name,Type,Status,Volume (mL)
+D-1,a,Blood,Accepted,2
+D-2,b,Blood,Accepted,2
+D-1,a,Blood,Rejected,2
+D-3,c,Blood,Accepted,<LOD
+D-2,b,Blood,Accepted,2.0
+"""
+
+
+def test_a_person_chooses_between_two_results(lab):
+    lab("POST", "/api/start", {"name": "Mia"})
+    file_id = lab.drop(TWICE)
+    state = lab("GET", "/api/state")[1]
+    # D-2 is printed twice with the same values, so there is nothing to ask.
+    assert [c["rowId"] for c in state["waiting"]] == ["D-2"]
+    twice, unreadable = state["imports"][0]["problems"]
+    assert [(o["line"], o["fields"]["Status"]) for o in twice["options"]] == [
+        (2, "Accepted"),
+        (4, "Rejected"),
+    ]
+    assert unreadable["options"][0]["fields"] == {"Name": "c", "Type": "Blood", "Status": "Accepted"}
+
+    choose = f"/api/files/{file_id}/choose"
+    assert lab("POST", choose, {"line": 2, "choose": 3})[0] == 404
+    assert lab("POST", choose, {"line": 2, "choose": 4})[1] == {"result": "suggested"}
+    assert lab("POST", choose, {"line": 2, "choose": 2})[0] == 409
+    assert lab("POST", choose, {"line": 5, "choose": 0})[1] == {"result": "left out"}
+    state = lab("GET", "/api/state")[1]
+    # Still only a suggestion. Approving is a separate step, like everything else.
+    assert {c["rowId"]: c["after"]["Status"] for c in state["waiting"]} == {
+        "D-1": "Rejected",
+        "D-2": "Accepted",
+    }
+    assert len(state["rows"]) == 12
+    assert [p["chosen"] for p in state["imports"][0]["problems"]] == [4, 0]
+
+
+def test_two_quick_choices_save_only_the_first(store):
+    store.save_import("a", "f", status="read", problems=[{"line": 2, "options": []}])
+    store.settle("a", "f", 0, 4)
+    with pytest.raises(Conflict):
+        store.settle("a", "f", 0, 2)
+    assert store.import_("a", "f")["problems"][0]["chosen"] == 4
+
+
+def test_another_visitor_cannot_choose_for_you(lab):
+    lab("POST", "/api/start", {"name": "Mia"})
+    file_id = lab.drop(TWICE)
+    lab("POST", "/api/start", {"name": "Eve"})
+    assert lab("POST", f"/api/files/{file_id}/choose", {"line": 2, "choose": 4})[0] == 404

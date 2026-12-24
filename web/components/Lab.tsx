@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react'
-import { api, ApiError, type Import, type State, type Waiting } from '@/lib/api'
+import { api, ApiError, type Import, type Problem, type State, type Waiting } from '@/lib/api'
 import { makeMessyFiles, type MessyFile } from '@/lib/messy'
 import { Preview } from './Preview'
 import { Questions } from './Questions'
@@ -234,6 +234,8 @@ function ImportCard({ item, state, act }: { item: Import; state: State; act: Act
   if (item.status === 'refused') {
     return <div className="card"><div className="bar"><b>{item.name}</b>{remove}</div><p className="problem">{item.problem}</p></div>
   }
+  const open = item.problems?.filter((p) => p.options?.length && p.chosen === undefined) ?? []
+  const settled = item.problems?.filter((p) => !open.includes(p)) ?? []
   const asked = (item.askColumns?.length ?? 0) + (item.askWords?.length ?? 0) > 0
   return (
     <div className="card">
@@ -243,11 +245,55 @@ function ImportCard({ item, state, act }: { item: Import; state: State; act: Act
         {count(item.suggested ?? 0, 'suggestion')} from this file, listed below.
         {(item.unchanged ?? 0) > 0 && ` ${count(item.unchanged!, 'line')} already matched your records.`}
       </p>
-      {(item.problems?.length ?? 0) > 0 && (
+      {open.map((p) => <Choice key={p.line} item={item} problem={p} columns={state.columns} act={act} />)}
+      {settled.length > 0 && (
         <ul>
-          {item.problems!.map((p) => <li key={p.line}><span className="problem">Line {p.line} was left out{p.rowId && ` (${p.rowId})`}.</span> {p.problem}</li>)}
+          {settled.map((p) =>
+            p.options?.length
+              ? <li key={p.line}><b>{p.rowId}</b>: {p.chosen ? (p.options.length > 1 ? `you chose line ${p.chosen}.` : 'you kept the rest of the line.') : 'you left it out.'}</li>
+              : <li key={p.line}><span className="problem">Line {p.line} was left out{p.rowId && ` (${p.rowId})`}.</span> {p.problem}</li>,
+          )}
         </ul>
       )}
+    </div>
+  )
+}
+
+/** Something only a person can settle, such as one sample with two different results. */
+function Choice({ item, problem, columns, act }: { item: Import; problem: Problem; columns: string[]; act: Act }) {
+  const [busy, setBusy] = useState(false)
+  const options = problem.options ?? []
+  const twice = options.length > 1
+  const names = columns.filter((name) => options.some((o) => name in o.fields))
+  const differs = names.filter((name) => new Set(options.map((o) => o.fields[name] ?? '')).size > 1)
+  const same = names.filter((name) => !differs.includes(name))
+  const choose = async (line: number) => {
+    setBusy(true)
+    await act(async () => {
+      const { result } = await api.choose(item.id, problem.line, line)
+      if (result === 'unchanged') return `${problem.rowId} already has those values, so there is nothing to approve.`
+    })
+    setBusy(false)
+  }
+  const list = (o: (typeof options)[number], which: string[]) => which.map((name) => `${name}: ${o.fields[name] ?? 'empty'}`).join(', ')
+  return (
+    <div className="choice" role="group" aria-label={`Choose for ${problem.rowId}`}>
+      {twice ? (
+        <p><b>{problem.rowId}</b> is in this file {options.length} times, with different results. Which line is right?</p>
+      ) : (
+        <p><b>{problem.rowId}</b>, line {problem.line}: {problem.problem}. Keep the rest of the line?</p>
+      )}
+      <div className="options">
+        {options.map((o) => (
+          <button key={o.line} disabled={busy} onClick={() => void choose(o.line)}>
+            <b>{twice ? `Line ${o.line}` : 'Keep the rest'}</b>
+            <span>{list(o, twice && differs.length > 0 ? differs : names)}</span>
+            {twice && o.bad.map((text) => <span key={text} className="problem">Can&rsquo;t read {text}</span>)}
+          </button>
+        ))}
+        <button disabled={busy} onClick={() => void choose(0)}><b>Leave it out</b><span>{twice ? 'Save neither' : 'Save nothing from this line'}</span></button>
+      </div>
+      {twice && same.length > 0 && <p className="soft small">The same in both: {list(options[0]!, same)}</p>}
     </div>
   )
 }

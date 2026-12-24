@@ -7,7 +7,8 @@ Live: https://d3pyc6pyta1am5.cloudfront.net (opens a private practice lab, no ac
 1. Drop in a CSV from a lab machine.
 2. Column names and words it doesn't know become questions. An AI model fills in its best guesses, and you correct them.
 3. Your answers are remembered for that machine, so its next file needs no questions and no AI.
-4. Every change waits for approval. Nothing is saved before that.
+4. When a file contradicts itself, such as one sample with two results, you choose which line is right.
+5. Every change waits for approval. Nothing is saved before that.
 
 ![The AI explains a machine's odd names](docs/questions.png)
 

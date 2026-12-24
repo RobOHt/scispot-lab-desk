@@ -36,7 +36,8 @@ for group in sets:
         plan = make_plan(table, memory(taught_by["truth"]))
         assert table.machine == file["machine"] and not plan.ask_columns and not plan.ask_words, file["text"]
         rows, problems = read_rows(table, plan)
-        assert len(rows) >= 3 and len(rows) + len(problems) == len(table.rows)
+        covered = len(rows) + sum(max(1, len(p.get("options", []))) for p in problems)
+        assert len(rows) >= 3 and covered == len(table.rows)
         trouble.update(
             p["problem"].split(":")[0].split(" is in ")[-1].split(" has ")[0][:12] for p in problems
         )

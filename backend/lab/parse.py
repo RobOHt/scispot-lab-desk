@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, localcontext
 
-from .sheet import SHEETS, Invalid, clean_fields, clean_row_id, plain_number
+from .sheet import SHEETS, Invalid, clean_row_id, clean_value, plain_number
 
 MAX_ROWS = 300
 MAX_COLUMNS = 40
@@ -304,50 +304,72 @@ def read_number(raw: str, column: str, factor: Decimal) -> str:
 
 
 def read_rows(table: Table, plan: Plan, sheet: str = "samples") -> tuple[list[dict], list[dict]]:
-    """Returns (good rows, problems). A bad row never stops the good ones."""
+    """Returns (good rows, problems). A bad row never stops the good ones.
+
+    A problem that a person can settle comes with options: the lines they can choose from.
+    """
     if ID not in plan.columns.values():
         raise Invalid("No column was marked as the Sample ID")
     kinds = {column.name: column.type for column in SHEETS[sheet]}
     factors = {h: unit_factor(h, c, plan.units.get(h)) for h, c in plan.columns.items() if c in UNITS}
     order = {h: day_first(table.values(h)) for h, c in plan.columns.items() if kinds.get(c) == "DATE"}
-    rows, problems = [], []
-    seen = Counter()
     at = next(i for i, h in enumerate(table.headers) if plan.columns.get(h) == ID)
-    for _, cells in table.rows:
-        if len(cells) == len(table.headers):
-            seen[cells[at].strip()] += 1
+    names = {column.name: column for column in SHEETS[sheet]}
+
+    def read_cell(header: str, column: str, raw: str) -> str:
+        if kinds[column] == "NUMBER":
+            raw = read_number(raw, column, factors[header])
+        elif kinds[column] == "DATE":
+            raw = read_date(raw, order[header])
+        elif kinds[column] == "CHOICE":
+            word, raw = raw, plan.words[column][simple(raw)]
+            if raw == SKIP:
+                raise Invalid(f"'{word[:40]}' was marked as unclear")
+        return clean_value(names[column], raw)
+
+    lines: dict[str, list[dict]] = {}
+    problems = []
     for line, cells in table.rows:
-        row_id = ""
         try:
             if len(cells) != len(table.headers):
                 raise Invalid(
                     f"This line has {len(cells)} cells, but the table has {len(table.headers)} columns"
                 )
             row_id = clean_row_id(cells[at])
-            if seen[row_id] > 1:
-                raise Invalid(
-                    f"{row_id} is in this file {seen[row_id]} times, so we can't tell which one is right"
-                )
-            fields = {}
-            for header, cell in zip(table.headers, cells):
-                column, raw = plan.columns.get(header, SKIP), cell.strip()
-                # An empty cell means the machine has nothing to say. It never erases a value.
-                if column in (SKIP, ID) or raw.lower() in BLANK:
-                    continue
-                try:
-                    if kinds[column] == "NUMBER":
-                        fields[column] = read_number(raw, column, factors[header])
-                    elif kinds[column] == "DATE":
-                        fields[column] = read_date(raw, order[header])
-                    elif kinds[column] == "CHOICE":
-                        fields[column] = plan.words[column][simple(raw)]
-                        if fields[column] == SKIP:
-                            raise Invalid(f"'{raw[:40]}' was marked as unclear")
-                    else:
-                        fields[column] = raw
-                except Invalid as problem:
-                    raise Invalid(f"{column}: {problem}") from None
-            rows.append({"line": line, "rowId": row_id, "fields": clean_fields(sheet, fields, partial=True)})
         except Invalid as problem:
-            problems.append({"line": line, "rowId": row_id, "problem": str(problem)})
+            problems.append({"line": line, "rowId": "", "problem": str(problem)})
+            continue
+        fields, bad = {}, []
+        for header, cell in zip(table.headers, cells):
+            column, raw = plan.columns.get(header, SKIP), cell.strip()
+            # An empty cell means the machine has nothing to say. It never erases a value.
+            if column in (SKIP, ID) or raw.lower() in BLANK:
+                continue
+            try:
+                fields[column] = read_cell(header, column, raw)
+            except Invalid as problem:
+                bad.append(f"{column}: {str(problem).removeprefix(column).strip()}")
+        lines.setdefault(row_id, []).append({"line": line, "fields": fields, "bad": bad})
+
+    rows = []
+    for row_id, found in lines.items():
+        first = found[0]
+        # The same line printed twice says the same thing twice. There is nothing to choose.
+        same = all((other["fields"], other["bad"]) == (first["fields"], first["bad"]) for other in found)
+        if same and not first["bad"]:
+            rows.append({"line": first["line"], "rowId": row_id, "fields": first["fields"]})
+            continue
+        found = [first] if same else found
+        problems.append(
+            {
+                "line": first["line"],
+                "rowId": row_id,
+                "problem": f"It's in this file {len(found)} times"
+                if len(found) > 1
+                else ". ".join(first["bad"]),
+                # A line with nothing left to save is not worth offering.
+                "options": [option for option in found if option["fields"]],
+            }
+        )
+    problems.sort(key=lambda p: p["line"])
     return rows, problems

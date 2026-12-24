@@ -274,6 +274,20 @@ class Store:
             ExpressionAttributeValues={f":{i}": value for i, value in enumerate(values.values())},
         )
 
+    def settle(self, lab: str, import_id: str, at: int, chosen: int) -> None:
+        """Notes which line a person chose for one problem. 0 means they left it out. Only the first answer counts."""
+        try:
+            self.table.update_item(
+                Key={"pk": f"LAB#{lab}#IMPORTS", "sk": f"IMPORT#{import_id}"},
+                UpdateExpression=f"SET problems[{at}].chosen = :chosen",
+                ConditionExpression=f"attribute_exists(problems[{at}]) AND attribute_not_exists(problems[{at}].chosen)",
+                ExpressionAttributeValues={":chosen": chosen},
+            )
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            raise Conflict("You already chose for this one") from None
+
     def teach(
         self, lab: str, fingerprint: str, *, name: str, columns: dict, units: dict, words: dict, by: str
     ) -> None:

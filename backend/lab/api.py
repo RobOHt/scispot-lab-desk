@@ -285,6 +285,35 @@ def _answers(store, _s3, me, body, _query, import_id):
     return {"ok": True}
 
 
+def _choose(store, _s3, me, body, _query, import_id):
+    """A person settles one problem in a file. Their choice becomes a normal suggestion, waiting for approval."""
+    item = _get_import(store, me, import_id)
+    line, chosen = body.get("line"), body.get("choose")
+    if type(line) is not int or type(chosen) is not int:
+        raise Invalid("That request isn't valid")
+    found = [(i, p) for i, p in enumerate(item.get("problems", [])) if p["line"] == line and p.get("options")]
+    if not found:
+        raise NotFound("That line doesn't exist")
+    at, problem = found[0]
+    if "chosen" in problem:
+        raise Conflict("You already chose for this one")
+    result = "left out"
+    if chosen:
+        option = next((o for o in problem["options"] if o["line"] == chosen), None)
+        if option is None:
+            raise NotFound("That line doesn't exist")
+        change = store.propose(
+            me["lab"], "samples", problem["rowId"], option["fields"], line=chosen, at=item["readAt"],
+            by=item.get("machine") or item["name"], source=f"import:{import_id}",
+            key=f"{me['lab']}|{import_id}|{problem['rowId']}",
+        )  # fmt: skip
+        result = "suggested" if change else "unchanged"
+        # Two windows can choose at once. The first suggestion stands, so note the line it really came from.
+        chosen = int(change["line"]) if change else chosen
+    store.settle(me["lab"], import_id, at, chosen)
+    return {"result": result}
+
+
 def _dismiss(store, _s3, me, _body, _query, import_id):
     _get_import(store, me, import_id)
     store.save_import(me["lab"], import_id, dismissed=True)
@@ -332,6 +361,7 @@ ROUTES = {
     ("GET", r"/api/search"): _search,
     ("POST", r"/api/files"): _upload,
     ("POST", r"/api/files/([0-9a-f]{16})/answers"): _answers,
+    ("POST", r"/api/files/([0-9a-f]{16})/choose"): _choose,
     ("POST", r"/api/files/([0-9a-f]{16})/dismiss"): _dismiss,
     ("POST", r"/api/changes"): _decide,
     ("POST", r"/api/machines/([0-9a-f]{24})/forget"): _forget,

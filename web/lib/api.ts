@@ -18,6 +18,15 @@ export interface Waiting {
 }
 export interface ColumnQuestion { header: string; examples: string[]; guess: string | null; why: string; unit: string | null }
 export interface WordQuestion { column: string; word: string; guess: string | null }
+export interface Problem {
+  line: number
+  rowId: string
+  problem: string
+  /** Lines the person can choose from. bad: values in that line we couldn't read. */
+  options?: { line: number; fields: Record<string, string>; bad: string[] }[]
+  /** The line they chose. 0 means they left it out. */
+  chosen?: number
+}
 export interface Import {
   id: string
   name: string
@@ -28,7 +37,7 @@ export interface Import {
   askWords?: WordQuestion[]
   ai?: 'used' | 'down' | 'limit'
   problem?: string
-  problems?: { line: number; rowId: string; problem: string }[]
+  problems?: Problem[]
   suggested?: number
   unchanged?: number
   learned?: number
@@ -75,6 +84,7 @@ export const api = {
     call<{ done: number; blocked: { id: string; error: string }[] }>('/changes', { approve, items }),
   answer: (id: string, columns: Record<string, string>, units: Record<string, string>, words: { column: string; word: string; choice: string | null }[]) =>
     call(`/files/${id}/answers`, { columns, units, words }),
+  choose: (id: string, line: number, choose: number) => call<{ result: string }>(`/files/${id}/choose`, { line, choose }),
   dismiss: (id: string) => call(`/files/${id}/dismiss`, {}),
   forget: (id: string) => call(`/machines/${id}/forget`, {}),
   search: (words: string) => call<{ rowIds: string[] }>(`/search?q=${encodeURIComponent(words)}`),
