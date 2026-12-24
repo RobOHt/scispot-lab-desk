@@ -8,8 +8,8 @@ terraform {
 
 variable "region" { default = "us-east-1" }
 variable "alert_email" { type = string }
-variable "mq_instance" { default = "mq.t3.micro" }
-variable "mq_version" { default = "3.13" }
+variable "mq_instance" { default = "mq.m7g.medium" }
+variable "mq_version" { default = "4.3" }
 
 provider "aws" {
   region = var.region

@@ -148,3 +148,6 @@ resource "aws_lambda_event_source_mapping" "rows" {
 
 output "table" { value = aws_dynamodb_table.lab.name }
 output "bucket" { value = aws_s3_bucket.files.id }
+output "mq_url" { value = aws_mq_broker.rabbit.instances[0].endpoints[0] }
+output "mq_secret" { value = aws_secretsmanager_secret.mq.arn }
+output "search_url" { value = "https://${aws_opensearch_domain.search.endpoint}" }
