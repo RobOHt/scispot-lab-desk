@@ -1,0 +1,13 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+build/
+node_modules/
+.next/
+out/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+.DS_Store
