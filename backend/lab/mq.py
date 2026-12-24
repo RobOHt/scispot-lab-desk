@@ -90,7 +90,7 @@ def send(queue: str, messages: list[dict]) -> None:
             )
 
 
-def work(queue: str, messages: list[dict], do) -> None:
+def work(queue: str, messages: list[dict], do, give_up=None) -> None:
     """Runs each message on its own, so one bad message can't hold up the rest."""
     for message in messages:
         try:
@@ -98,9 +98,15 @@ def work(queue: str, messages: list[dict], do) -> None:
         except Exception as error:  # noqa: BLE001 - whatever went wrong, the message must not be lost
             tries = message.get("tries", 0) + 1
             where = f"{queue}.failed" if tries >= TRIES else f"{queue}.retry"
-            print(json.dumps({"event": "message_failed", "to": where, "tries": tries, "error": repr(error)[:500]}))
+            print(
+                json.dumps(
+                    {"event": "message_failed", "to": where, "tries": tries, "error": repr(error)[:500]}
+                )
+            )
             # If this fails too, the error reaches Lambda and RabbitMQ keeps the original.
             send(where, [{**message, "tries": tries}])
+            if tries >= TRIES and give_up:
+                give_up(message)
 
 
 def waiting() -> dict[str, int]:

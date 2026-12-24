@@ -66,8 +66,18 @@ resource "aws_s3_bucket_lifecycle_configuration" "files" {
     id     = "forget"
     status = "Enabled"
     filter {}
-    expiration { days = 30 }
+    expiration { days = 7 }
     noncurrent_version_expiration { noncurrent_days = 1 }
+  }
+}
+
+# Browsers put files straight into the bucket, with a form the API signs for one file.
+resource "aws_s3_bucket_cors_configuration" "files" {
+  bucket = aws_s3_bucket.files.id
+  cors_rule {
+    allowed_methods = ["POST"]
+    allowed_origins = ["https://${aws_cloudfront_distribution.site.domain_name}"]
+    allowed_headers = ["*"]
   }
 }
 
@@ -152,8 +162,8 @@ resource "aws_opensearch_domain_policy" "search" {
     Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
-      Principal = { AWS = [for f in ["set_up", "on_index"] : aws_iam_role.fn[f].arn] }
-      Action    = ["es:ESHttpGet", "es:ESHttpPost", "es:ESHttpPut"]
+      Principal = { AWS = [for f in ["set_up", "on_index", "api"] : aws_iam_role.fn[f].arn] }
+      Action    = ["es:ESHttpGet", "es:ESHttpPost", "es:ESHttpPut", "es:ESHttpDelete"]
       Resource  = "${aws_opensearch_domain.search.arn}/*"
     }]
   })

@@ -2,11 +2,22 @@ import base64
 import json
 import random
 import threading
+from decimal import Decimal
 
 import boto3
 import handlers
 import pytest
-from lab.parse import parse
+from lab import ai, mq
+from lab.parse import (
+    day_first,
+    make_plan,
+    read_date,
+    read_number,
+    read_rows,
+    read_table,
+    split_unit,
+    unit_factor,
+)
 from lab.sheet import Invalid, clean_fields, plain_number
 from lab.store import Conflict, NotFound, Store
 from moto import mock_aws
@@ -27,7 +38,10 @@ def store(monkeypatch):
         boto3.client("dynamodb").create_table(
             TableName="lab",
             BillingMode="PAY_PER_REQUEST",
-            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+            KeySchema=[
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"},
+            ],
             AttributeDefinitions=[{"AttributeName": k, "AttributeType": "S"} for k in ("pk", "sk")],
         )
         boto3.client("s3").create_bucket(Bucket="files")
@@ -39,9 +53,28 @@ def add(store, row_id="S-1", **fields):
     return store.decide("a", change["id"], approve=True, by="Robin")
 
 
+def table_of(text):
+    return read_table(text.encode())
+
+
+def parse(text, memory=None):
+    table = table_of(text) if isinstance(text, str) else read_table(text)
+    plan = make_plan(table, memory)
+    assert not plan.ask_columns and not plan.ask_words, (plan.ask_columns, plan.ask_words)
+    return read_rows(table, plan)
+
+
 @pytest.mark.parametrize(
     "raw,want",
-    [("1.5e-4", "0.00015"), ("1E3", "1000"), ("0.10", "0.1"), ("100", "100"), ("0", "0"), ("0e-9", "0"), ("0.1", "0.1")],
+    [
+        ("1.5e-4", "0.00015"),
+        ("1E3", "1000"),
+        ("0.10", "0.1"),
+        ("100", "100"),
+        ("0", "0"),
+        ("0e-9", "0"),
+        ("0.1", "0.1"),
+    ],
 )
 def test_numbers_become_plain(raw, want):
     assert plain_number(raw) == want
@@ -75,15 +108,20 @@ def test_declining_leaves_the_row_alone(store):
     assert store.row("a", "samples", "S-1")["fields"]["Status"] == "Received"
 
 
-def test_a_stale_suggestion_is_blocked(store):
+def test_approving_an_old_view_is_blocked(store):
+    """The person sees Received -> Rejected. Meanwhile the record becomes Accepted."""
     add(store)
     first = store.propose("a", "samples", "S-1", {"Status": "Rejected"}, by="AI", source="chat")
     second = store.propose("a", "samples", "S-1", {"Status": "Accepted"}, by="Sam", source="hand")
-    store.decide("a", second["id"], approve=True, by="Robin")
-    with pytest.raises(Conflict, match="changed after"):
-        store.decide("a", first["id"], approve=True, by="Robin")
+    store.decide("a", second["id"], approve=True, by="Robin", seen=1)
+    with pytest.raises(Conflict, match="just changed"):
+        store.decide("a", first["id"], approve=True, by="Robin", seen=1)
     assert store.row("a", "samples", "S-1")["fields"]["Status"] == "Accepted"
-    assert store.change("a", first["id"])["status"] == "pending"
+    [open_change] = store.waiting("a")
+    assert (open_change["before"], open_change["seen"]) == ({"Status": "Accepted"}, 2)
+    store.decide("a", first["id"], approve=True, by="Robin", seen=2)
+    assert store.row("a", "samples", "S-1")["fields"]["Status"] == "Rejected"
+    assert store.log("a")[0]["before"] == {"Status": "Accepted"}
 
 
 def test_deciding_twice_is_blocked(store):
@@ -130,7 +168,13 @@ def test_random_decisions_keep_versions_and_log_in_step(store):
         else:
             try:
                 yes = pick.random() < 0.7
-                store.decide("a", pick.choice(open_ids), approve=yes, by="Robin")
+                store.decide(
+                    "a",
+                    pick.choice(open_ids),
+                    approve=yes,
+                    by="Robin",
+                    seen=pick.choice([approved] * 4 + [approved - 1]),
+                )
                 approved += yes
             except Conflict:
                 pass
@@ -140,34 +184,143 @@ def test_random_decisions_keep_versions_and_log_in_step(store):
 
 MACHINE = b"""Instrument: QX-200\r
 Run date;2026-12-23\r
-Sample ID;Sample Name;Matrix;QC Status;Conc (mg/mL);Operator\r
-S-1;Tube 1;blood;accepted;1.5e-4;Kim\r
-S-2;Tube 2;plasma;fine;2;Kim\r
-S-3;Tube 3;Serum;Received;;Kim\r
-S-1;Tube 1;blood;accepted;2;Kim\r
-S-4;Tube 4\r
+Sample ID;Sample Name;Type;Status;Conc (mg/mL);Collected\r
+S-1;Tube 1;blood;accepted;1.5e-4;2026-12-01\r
+S-2;Tube 2;plasma;Received;banana;\r
+S-3;Tube 3;Serum;Received;n/a;\r
+S-4;Tube 4;blood;accepted;2;\r
+S-4;Tube 4;blood;rejected;2;\r
+S-5;Tube 5\r
 """
 
 
 def test_reads_a_messy_machine_file():
+    table = read_table(MACHINE)
+    assert table.machine == "QX-200"
     rows, problems = parse(MACHINE)
     assert [row["rowId"] for row in rows] == ["S-1", "S-3"]
     assert rows[0]["fields"] == {
         "Name": "Tube 1", "Type": "Blood", "Status": "Accepted", "Concentration mg/mL": "0.00015",
+        "Collected": "2026-12-01",
     }  # fmt: skip
     assert "Concentration mg/mL" not in rows[1]["fields"]
-    assert [p["line"] for p in problems] == [5, 7, 8]
+    assert [p["line"] for p in problems] == [5, 7, 8, 9]
 
 
-def test_a_unit_we_do_not_know_is_not_guessed():
-    rows, _ = parse(b"Sample ID,Name,Conc (ng/mL)\nS-1,Tube,5\n")
-    assert rows[0]["fields"] == {"Name": "Tube"}
+@pytest.mark.parametrize("header,want", [
+    ("Vol (uL)", ("Vol", "ul")), ("Vol [µL]", ("Vol", "ul")), ("vol_ul", ("vol", "ul")), ("Conc. ng/mL", ("Conc.", "ng/ml")),
+    ("conc_ng_per_ml", ("conc", "ng/ml")), ("Volume", ("Volume", None)), ("Conc (cells/mL)", ("Conc", "?")),
+])  # fmt: skip
+def test_finds_the_unit_in_a_column_name(header, want):
+    assert split_unit(header) == want
 
 
-@pytest.mark.parametrize("data", [b"", b"\xff\xfe\x00", b"hello\nworld", b"Sample ID,ID,Name\n1,2,3"])
+def test_units_are_converted_exactly():
+    rows, _ = parse("Sample ID,Volume (uL),Conc (ng/mL)\nS-1,250,1500\nS-2,2 mL,0.1\n")
+    assert rows[0]["fields"] == {"Amount mL": "0.25", "Concentration mg/mL": "0.0015"}
+    assert rows[1]["fields"] == {"Amount mL": "2", "Concentration mg/mL": "0.0000001"}
+
+
+def test_a_number_without_a_unit_is_a_question():
+    assert make_plan(table_of("Sample ID,Volume\nS-1,250\n"), None).ask_columns == ["Volume"]
+
+
+def test_a_unit_that_does_not_fit_is_refused():
+    for header in ("Conc (cells/mL)", "Vol (uL)"):
+        with pytest.raises(Invalid):
+            unit_factor(header, "Concentration mg/mL")
+    with pytest.raises(Invalid):
+        read_number("5 mg/mL", "Amount mL", Decimal(1))
+
+
+@pytest.mark.parametrize("raw,order,want", [
+    ("2026-12-03", None, "2026-12-03"), ("20261203", None, "2026-12-03"), ("03-Dec-2026", None, "2026-12-03"),
+    ("Dec 3, 2026", None, "2026-12-03"), ("03/12/2026", True, "2026-12-03"), ("12/03/2026", False, "2026-12-03"),
+    ("5/5/2026", None, "2026-05-05"), ("2026-12-03 14:05:09", None, "2026-12-03"),
+])  # fmt: skip
+def test_dates(raw, order, want):
+    assert read_date(raw, order) == want
+
+
+@pytest.mark.parametrize(
+    "raw,order", [("03/04/2026", None), ("31/02/2026", True), ("soon", None), ("2026-13-01", None)]
+)
+def test_bad_or_unclear_dates_are_refused(raw, order):
+    with pytest.raises(Invalid):
+        read_date(raw, order)
+
+
+def test_other_dates_in_the_column_settle_the_order():
+    assert day_first(["03/04/2026", "25/04/2026"]) is True
+    assert day_first(["03/04/2026", "04/25/2026"]) is False
+    assert day_first(["03/04/2026"]) is None
+    assert day_first(["25/04/2026", "04/25/2026"]) is None
+
+
+@pytest.mark.parametrize("data", [
+    b"", b"\xff\xfe\x00", b"hello\nworld", b"Sample ID,sample id,Name\n1,2,3", b"1,2,3\n4,5,6", b"Sample ID,Name\n",
+    b"Sample ID,Name\n" + b"S-1,x\n" * 301,
+])  # fmt: skip
 def test_unreadable_files_are_refused(data):
     with pytest.raises(Invalid):
-        parse(data)
+        read_table(data)
+
+
+def test_what_a_person_taught_is_used_for_that_machine():
+    text = "Specimen,Verdict,Oper\nS-1,fine,Kim\nS-2,bad,Lee\n"
+    asked = make_plan(table_of(text), None)
+    assert asked.ask_columns == ["Specimen", "Verdict", "Oper"]
+    memory = {
+        "columns": {"specimen": "Sample ID", "verdict": "Status", "oper": ""},
+        "words": {"Status": {"fine": "Accepted", "bad": ""}},
+    }
+    rows, problems = parse(text, memory)
+    assert rows[0]["fields"] == {"Status": "Accepted"}
+    assert "unclear" in problems[0]["problem"]
+
+
+ODD = b"Specimen No.,Label,Matrix,Verdict,Vol (uL),Oper\nS-1,Tube 1,Blood,fine,250,Kim\n"
+SAID = {
+    "columns": [
+        {"header": "Specimen No.", "column": "Sample ID", "why": "tube code"},
+        {"header": "Label", "column": "Name", "why": "x"},
+        {"header": "Matrix", "column": "Type", "why": "x"},
+        {"header": "Verdict", "column": "Status", "why": "x"},
+        {"header": "Vol (uL)", "column": "Concentration mg/mL", "why": "wrong unit, must be dropped"},
+        {"header": "Oper", "column": None, "why": "who ran it"},
+        {"header": "Invented", "column": "Freezer", "why": "not in the file"},
+    ],
+    "words": [{"column": "Verdict", "word": "fine", "choice": "Accepted"}],
+}
+
+
+@pytest.fixture
+def lab(store, monkeypatch):
+    """The whole path, with a stand-in for RabbitMQ and the AI."""
+    monkeypatch.setattr(ai, "_ask", lambda question: SAID)
+    monkeypatch.setattr(
+        mq, "send", lambda queue, messages: handlers.on_files(files_event(messages[0]["key"]), None)
+    )
+    cookie = {}
+
+    def call(method, path, body=None, headers=None, query=None):
+        answer = handlers.api({
+            "requestContext": {"http": {"method": method}}, "rawPath": path, "headers": headers or {"x-lab": "1"},
+            "cookies": [cookie["is"]] if cookie else [], "body": json.dumps(body or {}), "queryStringParameters": query,
+        }, None)  # fmt: skip
+        if answer.get("cookies"):
+            cookie["is"] = answer["cookies"][0].split(";")[0]
+        return answer["statusCode"], json.loads(answer["body"])
+
+    def drop(data, name="run.csv"):
+        status, made = call("POST", "/api/files", {"name": name})
+        assert status == 200
+        boto3.client("s3").put_object(Bucket="files", Key=made["form"]["fields"]["key"], Body=data)
+        handlers.on_files(files_event(made["form"]["fields"]["key"]), None)
+        return made["id"]
+
+    call.drop = drop
+    return call
 
 
 def files_event(key):
@@ -175,21 +328,112 @@ def files_event(key):
     return {"rmqMessagesByQueue": {"files::/": [{"data": data}]}}
 
 
-def test_the_same_file_message_twice_adds_nothing(store):
-    key = "uploads/a/imp1/run.csv"
-    boto3.client("s3").put_object(Bucket="files", Key=key, Body=MACHINE)
-    handlers.on_files(files_event(key), None)
-    handlers.on_files(files_event(key), None)
-    assert len(store.changes("a")) == 2
-    done = store.import_("a", "imp1")
-    assert (done["status"], done["suggested"], len(done["problems"])) == ("read", 2, 3)
-    assert store.rows("a", "samples") == []
+ANSWERS = {
+    "columns": {
+        "Specimen No.": "Sample ID", "Label": "Name", "Matrix": "Type", "Verdict": "Status", "Vol (uL)": "Amount mL", "Oper": "",
+    },
+    "words": [{"column": "Status", "word": "fine", "choice": "Accepted"}],
+}  # fmt: skip
 
 
-def test_a_hopeless_file_is_explained_not_retried(store):
-    boto3.client("s3").put_object(Bucket="files", Key="uploads/a/imp2/x.csv", Body=b"nothing here")
-    handlers.on_files(files_event("uploads/a/imp2/x.csv"), None)
-    assert store.import_("a", "imp2")["status"] == "refused"
+def test_from_an_odd_file_to_a_saved_sample_and_no_ai_the_second_time(lab, monkeypatch):
+    assert lab("GET", "/api/state")[0] == 401
+    assert lab("POST", "/api/start", {"name": "Mia"})[0] == 200
+    assert len(lab("GET", "/api/state")[1]["rows"]) == 12
+    file_id = lab.drop(ODD)
+    [item] = lab("GET", "/api/state")[1]["imports"]
+    guesses = {q["header"]: q["guess"] for q in item["askColumns"]}
+    assert item["status"] == "questions" and guesses["Specimen No."] == "Sample ID" and guesses["Oper"] == ""
+    assert guesses["Vol (uL)"] is None  # the AI's answer didn't fit the unit
+    assert item["askWords"] == [{"column": "Status", "word": "fine", "guess": "Accepted"}]
+    assert lab("GET", "/api/state")[1]["waiting"] == []
+
+    assert lab("POST", f"/api/files/{file_id}/answers", ANSWERS)[0] == 200
+    state = lab("GET", "/api/state")[1]
+    [change] = state["waiting"]
+    assert change["after"] == {"Name": "Tube 1", "Type": "Blood", "Status": "Accepted", "Amount mL": "0.25"}
+    assert len(state["rows"]) == 12
+    decided = {"approve": True, "items": [{"id": change["id"], "seen": 0}]}
+    assert lab("POST", "/api/changes", decided)[1] == {"done": 1, "blocked": []}
+    assert len(lab("GET", "/api/state")[1]["rows"]) == 13
+    assert lab("POST", "/api/changes", decided)[1]["done"] == 0
+
+    monkeypatch.setattr(ai, "_ask", lambda question: pytest.fail("the AI was asked again"))
+    lab.drop(ODD.replace(b"S-1", b"S-2").replace(b"250", b"100"))
+    state = lab("GET", "/api/state")[1]
+    assert state["imports"][0]["status"] == "read" and state["imports"][0]["learned"] == 7
+    assert state["waiting"][0]["after"]["Amount mL"] == "0.1"
+
+    assert lab("POST", f"/api/machines/{state['machines'][0]['id']}/forget")[0] == 200
+    assert lab("GET", "/api/state")[1]["machines"] == []
+
+
+@pytest.mark.parametrize("change,problem", [
+    ({"Oper": "Status"}, "can't both be"), ({"Oper": "Banana"}, "Choose what"), ({"Oper": None}, "Choose what"),
+    ({"Vol (uL)": "Concentration mg/mL"}, "can't be turned"),
+])  # fmt: skip
+def test_bad_answers_teach_nothing(lab, change, problem):
+    lab("POST", "/api/start", {"name": "Mia"})
+    file_id = lab.drop(ODD)
+    status, body = lab(
+        "POST", f"/api/files/{file_id}/answers", {**ANSWERS, "columns": {**ANSWERS["columns"], **change}}
+    )
+    assert status == 422 and problem in body["error"]
+    assert lab("GET", "/api/state")[1]["machines"] == []
+
+
+def test_the_app_works_when_the_ai_is_down(lab, monkeypatch):
+    def down(_question):
+        raise TimeoutError
+
+    monkeypatch.setattr(ai, "_ask", down)
+    lab("POST", "/api/start", {"name": "Mia"})
+    file_id = lab.drop(ODD)
+    [item] = lab("GET", "/api/state")[1]["imports"]
+    assert item["ai"] == "down" and all(q["guess"] is None for q in item["askColumns"])
+    # Nobody could ask about "fine" yet, so it comes as a second question.
+    assert lab("POST", f"/api/files/{file_id}/answers", {**ANSWERS, "words": []})[0] == 200
+    [item] = lab("GET", "/api/state")[1]["imports"]
+    assert (
+        item["status"] == "questions" and item["askColumns"] == [] and item["askWords"][0]["word"] == "fine"
+    )
+
+
+def test_the_ai_has_a_daily_limit(lab, monkeypatch):
+    monkeypatch.setattr(handlers, "AI_PER_DAY", 1)
+    lab("POST", "/api/start", {"name": "Mia"})
+    lab.drop(ODD.replace(b"Oper", b"Who"))
+    lab.drop(ODD)
+    assert sorted(item["ai"] for item in lab("GET", "/api/state")[1]["imports"]) == ["limit", "used"]
+
+
+def test_a_hopeless_file_is_explained(lab):
+    lab("POST", "/api/start", {"name": "Mia"})
+    lab.drop(b"nothing here")
+    assert lab("GET", "/api/state")[1]["imports"][0]["status"] == "refused"
+
+
+def test_visitors_cannot_reach_each_other(lab):
+    lab("POST", "/api/start", {"name": "Mia"})
+    file_id = lab.drop(ODD)
+    lab("POST", f"/api/files/{file_id}/answers", ANSWERS)
+    change = lab("GET", "/api/state")[1]["waiting"][0]
+    lab("POST", "/api/start", {"name": "Eve"})
+    state = lab("GET", "/api/state")[1]
+    assert state["waiting"] == [] and state["imports"] == [] and state["machines"] == []
+    answer = lab("POST", "/api/changes", {"approve": True, "items": [{"id": change["id"], "seen": 0}]})[1]
+    assert answer["done"] == 0
+    assert lab("POST", f"/api/files/{file_id}/answers", ANSWERS)[0] == 404
+
+
+def test_requests_from_other_websites_are_refused(lab):
+    assert lab("POST", "/api/start", {"name": "Mia"}, headers={"content-type": "text/plain"})[0] == 403
+
+
+def test_leaving_ends_the_session(lab):
+    lab("POST", "/api/start", {"name": "Mia"})
+    lab("POST", "/api/leave")
+    assert lab("GET", "/api/state")[0] == 401
 
 
 def test_real_threads_only_one_approval_wins(store):

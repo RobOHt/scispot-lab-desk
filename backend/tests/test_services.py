@@ -95,7 +95,9 @@ def test_search(opensearch):
     search.save(row("a", "S-001", 1, Name="Old name", Status="Received"))  # late message
     search.save(row("a", "S-001", 2, Name="Mouse liver", Status="Rejected"))  # same message twice
     search.save(row("b", "S-001", 1, Name="Mouse secret", Status="Rejected"))
-    urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:9200/{search.INDEX}/_refresh", method="POST"))
+    urllib.request.urlopen(
+        urllib.request.Request(f"http://127.0.0.1:9200/{search.INDEX}/_refresh", method="POST")
+    )
     found = search.find("a", "mouse")
     assert [(r["lab"], r["fields"]["Name"]) for r in found] == [("a", "Mouse liver")]
     assert search.find("a", "s-001") and search.find("a", "S-0") and search.find("a", "mosue")

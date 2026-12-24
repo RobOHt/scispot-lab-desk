@@ -5,12 +5,18 @@ One table. Everything a lab owns sits under a key that starts with its lab id:
   LAB#<lab>#CHANGES        CHANGE#<id>    a proposed change
   LAB#<lab>#LOG            <time>#<id>    what happened, never edited
   LAB#<lab>#IMPORTS        IMPORT#<id>    an uploaded file
+  LAB#<lab>#MACHINES       MACHINE#<id>   what people taught us about one machine's files
+  SESSION#<hash>           SESSION        who is signed in, and which lab they are in
+  COUNT#<what>#<day>       COUNT          daily limits
+
+Everything expires 7 days after it was last written, because visitors get a practice lab.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import time
 import uuid
 from datetime import UTC, datetime
 
@@ -29,9 +35,15 @@ class Conflict(Exception):
     """Someone else got there first."""
 
 
+KEEP_SECONDS = 7 * 24 * 3600
+
+
+def expires() -> int:
+    return int(time.time()) + KEEP_SECONDS
+
+
 def now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
-
 
 
 class Store:
@@ -75,8 +87,41 @@ class Store:
             raise NotFound("That change doesn't exist")
         return found
 
-    def changes(self, lab: str, limit: int = 1000) -> list[dict]:
+    def changes(self, lab: str, limit: int = 20_000) -> list[dict]:
         return self._all(f"LAB#{lab}#CHANGES", "CHANGE#", limit)
+
+    def waiting(self, lab: str, sheet: str = "samples") -> list[dict]:
+        """Open suggestions, compared with each record as it is now, not as it was when the file came in."""
+        rows = {row["rowId"]: row for row in self.rows(lab, sheet)}
+        found = []
+        for change in self.changes(lab):
+            if change["status"] != "pending" or change["sheet"] != sheet:
+                continue
+            row = rows.get(change["rowId"])
+            before = row["fields"] if row else {}
+            after = {name: value for name, value in change["after"].items() if before.get(name, "") != value}
+            if after:
+                found.append(
+                    {k: change[k] for k in ("id", "rowId", "by", "source", "at", "line")}
+                    | {"isNew": row is None, "seen": int(row["version"]) if row else 0, "after": after}
+                    | {"before": {name: before.get(name, "") for name in after}}
+                )
+        return sorted(found, key=lambda c: (c["at"], c["line"]))
+
+    def imports(self, lab: str) -> list[dict]:
+        found = self._all(f"LAB#{lab}#IMPORTS", "IMPORT#", 200)
+        return sorted(found, key=lambda item: item.get("startedAt", ""), reverse=True)
+
+    def machines(self, lab: str) -> list[dict]:
+        return self._all(f"LAB#{lab}#MACHINES", "MACHINE#", 200)
+
+    def machine(self, lab: str, fingerprint: str) -> dict | None:
+        return self._get(f"LAB#{lab}#MACHINES", f"MACHINE#{fingerprint}")
+
+    def session(self, token_hash: str) -> dict | None:
+        found = self._get(f"SESSION#{token_hash}", "SESSION")
+        # DynamoDB can take days to remove an expired item, so check the time as well.
+        return found if found and int(found["expires"]) > time.time() else None
 
     def log(self, lab: str, limit: int = 100) -> list[dict]:
         return self._all(f"LAB#{lab}#LOG", "", limit, newest_first=True)
@@ -87,7 +132,17 @@ class Store:
     # Writing
 
     def propose(
-        self, lab: str, sheet: str, row_id: str, fields: dict, *, by: str, source: str, key: str | None = None
+        self,
+        lab: str,
+        sheet: str,
+        row_id: str,
+        fields: dict,
+        *,
+        by: str,
+        source: str,
+        key: str | None = None,
+        line: int = 0,
+        at: str | None = None,
     ) -> dict | None:
         """Saves a suggestion. The lab record itself is not touched.
 
@@ -99,10 +154,8 @@ class Store:
         row_id = clean_row_id(row_id)
         current = self.row(lab, sheet, row_id)
         after = clean_fields(sheet, fields, partial=current is not None)
-        before = {name: current["fields"].get(name, "") for name in after} if current else {}
         if current:
-            after = {name: value for name, value in after.items() if before[name] != value}
-            before = {name: before[name] for name in after}
+            after = {name: value for name, value in after.items() if current["fields"].get(name, "") != value}
         if not after:
             return None
         change_id = hashlib.sha256(key.encode()).hexdigest()[:24] if key else uuid.uuid4().hex[:24]
@@ -112,13 +165,13 @@ class Store:
             "id": change_id,
             "sheet": sheet,
             "rowId": row_id,
-            "before": before,
             "after": after,
-            "baseVersion": int(current["version"]) if current else 0,
+            "line": line,
+            "expires": expires(),
             "status": "pending",
             "by": by,
             "source": source,
-            "at": now(),
+            "at": at or now(),
         }
         try:
             self.table.put_item(Item=item, ConditionExpression="attribute_not_exists(pk)")
@@ -128,13 +181,18 @@ class Store:
             return self.change(lab, change_id)
         return item
 
-    def decide(self, lab: str, change_id: str, *, approve: bool, by: str) -> dict:
-        """Approve or decline. The decision, the row and the log are saved together or not at all."""
+    def decide(self, lab: str, change_id: str, *, approve: bool, by: str, seen: int = 0) -> dict:
+        """Approve or decline. The decision, the row and the log are saved together or not at all.
+
+        seen is the version of the record on the person's screen. If the record has changed since then,
+        nothing is saved: they must look again.
+        """
         change = self.change(lab, change_id)
         if change["status"] != "pending":
             raise Conflict(f"Already {change['status']} by {change['decidedBy']}")
         at, status = now(), "approved" if approve else "declined"
-        base = int(change["baseVersion"])
+        current = self.row(lab, change["sheet"], change["rowId"])
+        old = current["fields"] if current else {}
         writes = [
             {
                 "Update": {
@@ -143,7 +201,12 @@ class Store:
                     "UpdateExpression": "SET #s = :new, decidedBy = :by, decidedAt = :at",
                     "ConditionExpression": "#s = :pending",
                     "ExpressionAttributeNames": {"#s": "status"},
-                    "ExpressionAttributeValues": {":new": status, ":by": by, ":at": at, ":pending": "pending"},
+                    "ExpressionAttributeValues": {
+                        ":new": status,
+                        ":by": by,
+                        ":at": at,
+                        ":pending": "pending",
+                    },
                 }
             },
             {
@@ -155,7 +218,9 @@ class Store:
                         "what": status,
                         "by": by,
                         "at": at,
-                        **{k: change[k] for k in ("sheet", "rowId", "before", "after", "source")},
+                        **{k: change[k] for k in ("sheet", "rowId", "after", "source")},
+                        "before": {name: old.get(name, "") for name in change["after"]},
+                        "expires": expires(),
                         "suggestedBy": change["by"],
                     },
                     "ConditionExpression": "attribute_not_exists(pk)",
@@ -163,17 +228,17 @@ class Store:
             },
         ]
         if approve:
-            current = self.row(lab, change["sheet"], change["rowId"])
-            if (int(current["version"]) if current else 0) != base:
-                raise Conflict("This record changed after the suggestion was made. Look at it again first")
+            if (int(current["version"]) if current else 0) != seen:
+                raise Conflict("This record just changed. Look at it again first")
             row = {
                 "pk": f"LAB#{lab}#SHEET#{change['sheet']}",
                 "sk": f"ROW#{change['rowId']}",
                 "lab": lab,
                 "sheet": change["sheet"],
                 "rowId": change["rowId"],
-                "fields": {**(current["fields"] if current else {}), **change["after"]},
-                "version": base + 1,
+                "fields": {**old, **change["after"]},
+                "version": seen + 1,
+                "expires": expires(),
                 "changedBy": by,
                 "changedAt": at,
             }
@@ -182,7 +247,7 @@ class Store:
                 put |= {
                     "ConditionExpression": "#v = :base",
                     "ExpressionAttributeNames": {"#v": "version"},
-                    "ExpressionAttributeValues": {":base": base},
+                    "ExpressionAttributeValues": {":base": seen},
                 }
             else:
                 put["ConditionExpression"] = "attribute_not_exists(pk)"
@@ -199,6 +264,103 @@ class Store:
         return {**change, "status": status, "decidedBy": by, "decidedAt": at}
 
     def save_import(self, lab: str, import_id: str, **values) -> None:
-        self.table.put_item(
-            Item={"pk": f"LAB#{lab}#IMPORTS", "sk": f"IMPORT#{import_id}", "id": import_id, "at": now(), **values}
+        """Adds to what is already known about this file."""
+        values |= {"id": import_id, "expires": expires()}
+        self.table.update_item(
+            Key={"pk": f"LAB#{lab}#IMPORTS", "sk": f"IMPORT#{import_id}"},
+            UpdateExpression="SET " + ", ".join(f"#{i} = :{i}" for i in range(len(values))),
+            ExpressionAttributeNames={f"#{i}": name for i, name in enumerate(values)},
+            ExpressionAttributeValues={f":{i}": value for i, value in enumerate(values.values())},
         )
+
+    def teach(self, lab: str, fingerprint: str, *, name: str, columns: dict, words: dict, by: str) -> None:
+        """Remembers a person's answers for the next file from this machine."""
+        for _ in range(5):
+            known = self.machine(lab, fingerprint)
+            old = known or {"columns": {}, "words": {}, "version": 0}
+            merged = {column: dict(entries) for column, entries in old["words"].items()}
+            for column, entries in words.items():
+                merged.setdefault(column, {}).update(entries)
+            item = {
+                "pk": f"LAB#{lab}#MACHINES",
+                "sk": f"MACHINE#{fingerprint}",
+                "id": fingerprint,
+                "name": name,
+                "columns": {**old["columns"], **columns},
+                "words": merged,
+                "version": int(old["version"]) + 1,
+                "by": by,
+                "at": now(),
+                "expires": expires(),
+            }
+            try:
+                self.table.put_item(
+                    Item=item,
+                    ConditionExpression="#v = :old" if known else "attribute_not_exists(pk)",
+                    **(
+                        {
+                            "ExpressionAttributeNames": {"#v": "version"},
+                            "ExpressionAttributeValues": {":old": int(old["version"])},
+                        }
+                        if known
+                        else {}
+                    ),
+                )
+                return
+            except ClientError as error:
+                if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                    raise
+        raise Conflict("Someone else is teaching this machine right now. Try again")
+
+    def forget(self, lab: str, fingerprint: str) -> None:
+        self.table.delete_item(Key={"pk": f"LAB#{lab}#MACHINES", "sk": f"MACHINE#{fingerprint}"})
+
+    def start(self, token_hash: str, name: str, rows: list[dict]) -> str:
+        """A new visitor gets a lab of their own, with practice samples in it."""
+        lab = uuid.uuid4().hex[:16]
+        with self.table.batch_writer() as batch:
+            for row in rows:
+                fields = clean_fields("samples", row["fields"], partial=False)
+                batch.put_item(
+                    Item={
+                        "pk": f"LAB#{lab}#SHEET#samples",
+                        "sk": f"ROW#{row['rowId']}",
+                        "lab": lab,
+                        "sheet": "samples",
+                        "rowId": row["rowId"],
+                        "fields": fields,
+                        "version": 1,
+                        "changedBy": "Practice data",
+                        "changedAt": now(),
+                        "expires": expires(),
+                    }
+                )
+        # The session comes last, so nobody can walk into a half filled lab.
+        self.table.put_item(
+            Item={
+                "pk": f"SESSION#{token_hash}",
+                "sk": "SESSION",
+                "lab": lab,
+                "name": name,
+                "expires": expires(),
+            }
+        )
+        return lab
+
+    def end(self, token_hash: str) -> None:
+        self.table.delete_item(Key={"pk": f"SESSION#{token_hash}", "sk": "SESSION"})
+
+    def use(self, what: str, limit: int) -> bool:
+        """Counts one use today. False once the limit is reached."""
+        try:
+            self.table.update_item(
+                Key={"pk": f"COUNT#{what}#{now()[:10]}", "sk": "COUNT"},
+                UpdateExpression="ADD used :one SET expires = :expires",
+                ConditionExpression="attribute_not_exists(used) OR used < :limit",
+                ExpressionAttributeValues={":one": 1, ":limit": limit, ":expires": expires()},
+            )
+            return True
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            return False

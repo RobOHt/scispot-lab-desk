@@ -11,26 +11,38 @@ locals {
       "ec2:DescribeSecurityGroups", "ec2:DescribeSubnets", "ec2:DescribeVpcs",
     ] },
   ]
-  search_write = { Effect = "Allow", Action = ["es:ESHttpGet", "es:ESHttpPut"], Resource = "${aws_opensearch_domain.search.arn}/*" }
+  ai_key       = "/lab-desk/openrouter-key" # put there by hand, so it never ends up in the state file
+  ai_key_arn   = "arn:aws:ssm:${var.region}:${local.account}:parameter${local.ai_key}"
+  search_write = { Effect = "Allow", Action = ["es:ESHttpGet", "es:ESHttpPut", "es:ESHttpDelete"], Resource = "${aws_opensearch_domain.search.arn}/*" }
 
   fns = {
     set_up    = { timeout = 60, allow = [local.secret_read, local.search_write] }
     on_upload = { timeout = 30, allow = [local.secret_read] }
     on_files = { timeout = 60, allow = concat(local.mq_listen, [
       { Effect = "Allow", Action = ["s3:GetObject", "s3:GetObjectVersion"], Resource = "${aws_s3_bucket.files.arn}/uploads/*" },
-      { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:PutItem"], Resource = aws_dynamodb_table.lab.arn },
+      { Effect = "Allow", Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"], Resource = aws_dynamodb_table.lab.arn },
+      { Effect = "Allow", Action = "ssm:GetParameter", Resource = local.ai_key_arn },
     ]) }
     on_row = { timeout = 30, allow = [local.secret_read, {
       Effect   = "Allow"
       Action   = ["dynamodb:GetRecords", "dynamodb:GetShardIterator", "dynamodb:DescribeStream", "dynamodb:ListStreams"]
       Resource = aws_dynamodb_table.lab.stream_arn
     }] }
+    api = { timeout = 28, allow = [
+      local.secret_read,
+      { Effect = "Allow", Action = "es:ESHttpPost", Resource = "${aws_opensearch_domain.search.arn}/rows/_search" },
+      { Effect = "Allow", Action = "s3:PutObject", Resource = "${aws_s3_bucket.files.arn}/uploads/*" },
+      { Effect = "Allow", Resource = aws_dynamodb_table.lab.arn, Action = [
+        "dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem",
+        "dynamodb:BatchWriteItem",
+      ] },
+    ] }
     on_index = { timeout = 60, allow = concat(local.mq_listen, [local.search_write]) }
   }
 }
 
 resource "aws_iam_role" "fn" {
-  for_each = toset(["set_up", "on_upload", "on_files", "on_row", "on_index"])
+  for_each = toset(["set_up", "on_upload", "on_files", "on_row", "on_index", "api"])
   name     = "${local.name}-${each.key}"
   assume_role_policy = jsonencode({
     Version   = "2012-10-17"
@@ -67,7 +79,7 @@ resource "aws_lambda_function" "fn" {
   handler          = "handlers.${each.key}"
   runtime          = "python3.13"
   architectures    = ["arm64"]
-  memory_size      = 512
+  memory_size      = 1024
   timeout          = each.value.timeout
   filename         = data.archive_file.code.output_path
   source_code_hash = data.archive_file.code.output_base64sha256
@@ -76,6 +88,7 @@ resource "aws_lambda_function" "fn" {
       TABLE      = aws_dynamodb_table.lab.name
       BUCKET     = aws_s3_bucket.files.id
       MQ_URL     = aws_mq_broker.rabbit.instances[0].endpoints[0]
+      AI_KEY     = local.ai_key
       MQ_SECRET  = aws_secretsmanager_secret.mq.arn
       SEARCH_URL = "https://${aws_opensearch_domain.search.endpoint}"
     }
@@ -138,8 +151,7 @@ resource "aws_lambda_event_source_mapping" "rows" {
   filter_criteria {
     filter {
       pattern = jsonencode({
-        eventName = ["INSERT", "MODIFY"]
-        dynamodb  = { NewImage = { sk = { S = [{ prefix = "ROW#" }] } } }
+        dynamodb = { Keys = { sk = { S = [{ prefix = "ROW#" }] } } }
       })
     }
   }

@@ -75,6 +75,15 @@ def save(row: dict) -> None:
             raise
 
 
+def remove(row: dict) -> None:
+    key = quote(f"{row['lab']}|{row['sheet']}|{row['rowId']}", safe="")
+    try:
+        _call("DELETE", f"{INDEX}/_doc/{key}")
+    except SearchError as error:
+        if error.status != 404:
+            raise
+
+
 def find(lab: str, words: str, limit: int = 50) -> list[dict]:
     query = {
         "size": limit,
