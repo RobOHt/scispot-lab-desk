@@ -20,7 +20,7 @@ body {
   -webkit-text-size-adjust: 100%;
 }
 .shell { display: grid; grid-template-columns: 264px minmax(0, 1fr); min-height: 100vh; }
-main { width: 100%; max-width: 1080px; padding: 32px 32px 48px; }
+main { width: 100%; max-width: 1080px; margin: 0 auto; padding: 32px 32px 48px; }
 main.start { margin: 0 auto; }
 h1, h2, h3, p, ul { margin: 0; padding: 0; }
 h1 { font-size: 24px; line-height: 1.25; overflow-wrap: anywhere; }
