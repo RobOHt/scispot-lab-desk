@@ -20,7 +20,7 @@ body {
   -webkit-text-size-adjust: 100%;
 }
 .shell { display: grid; grid-template-columns: 264px minmax(0, 1fr); min-height: 100vh; }
-main { width: 100%; max-width: 960px; padding: 32px 40px 48px; }
+main { width: 100%; max-width: 1080px; padding: 32px 32px 48px; }
 main.start { margin: 0 auto; }
 h1, h2, h3, p, ul { margin: 0; padding: 0; }
 h1 { font-size: 24px; line-height: 1.25; overflow-wrap: anywhere; }
@@ -123,7 +123,7 @@ input[type='text'], input[type='search'], select {
 
 .scroll { overflow-x: auto; margin-top: 12px; }
 table { border-collapse: collapse; width: 100%; font-size: 15px; }
-th, td { text-align: left; padding: 10px 18px 10px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th, td { text-align: left; padding: 10px 14px 10px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th { color: var(--soft); font-weight: 500; font-size: 14px; }
 td.number { font-variant-numeric: tabular-nums; }
 tr.fresh td { background: var(--new); }
