@@ -6,6 +6,7 @@ import json
 import os
 import urllib.error
 import urllib.request
+from functools import cache
 from urllib.parse import quote
 
 import boto3
@@ -33,13 +34,15 @@ class SearchError(Exception):
         self.status = status
 
 
+_session = cache(boto3.Session)  # building one takes a while, so keep it
+
+
 def _call(method: str, path: str, body: dict | None = None) -> dict:
     url = f"{os.environ['SEARCH_URL'].rstrip('/')}/{path}"
     data = None if body is None else json.dumps(body).encode()
     request = AWSRequest(method=method, url=url, data=data, headers={"content-type": "application/json"})
     if url.startswith("https"):  # local tests talk plain http, without a signature
-        session = boto3.Session()
-        SigV4Auth(session.get_credentials(), "es", session.region_name).add_auth(request)
+        SigV4Auth(_session().get_credentials(), "es", _session().region_name).add_auth(request)
     try:
         with urllib.request.urlopen(
             urllib.request.Request(url, data, dict(request.headers), method=method), timeout=10

@@ -41,6 +41,8 @@ export interface Import {
   suggested?: number
   unchanged?: number
   learned?: number
+  approved: number
+  declined: number
 }
 export interface Machine { id: string; name: string; columns: Record<string, string>; units: Record<string, string>; words: Record<string, Record<string, string>> }
 export interface State {
@@ -96,5 +98,6 @@ export const api = {
     const answer = await fetch(form.url, { method: 'POST', body }).catch(() => null)
     if (!answer?.ok) await call(`/files/${id}/dismiss`, {}).catch(() => null)
     if (!answer?.ok) throw new ApiError(answer?.status ?? 0, "The file didn't upload. Please try again")
+    return id
   },
 }

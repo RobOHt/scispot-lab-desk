@@ -1,12 +1,13 @@
 'use client'
 
-import { useState, type FormEvent, type ReactNode } from 'react'
+import { useState, type FormEvent } from 'react'
 import { api, type Import, type State } from '@/lib/api'
+import type { Act } from './Lab'
 
 const UNSET = '?'
 
 /** Asked once per machine. The answers are saved, so its next file needs no help. */
-export function Questions({ item, state, act, remove }: { item: Import; state: State; act: (job: () => Promise<string | void>) => Promise<void>; remove: ReactNode }) {
+export function Questions({ item, state, act }: { item: Import; state: State; act: Act }) {
   const askColumns = item.askColumns ?? []
   const askWords = item.askWords ?? []
   const [columns, setColumns] = useState(() => Object.fromEntries(askColumns.map((q) => [q.header, q.guess ?? UNSET])))
@@ -40,8 +41,8 @@ export function Questions({ item, state, act, remove }: { item: Import; state: S
   }
 
   return (
-    <form className="card ask" onSubmit={(event) => void save(event)}>
-      <div className="bar"><h2>What does {item.machine || item.name} mean?</h2>{remove}</div>
+    <form className="ask" onSubmit={(event) => void save(event)}>
+      <h2>What does this machine mean?</h2>
       <p>
         {guessed ? 'The AI filled in its best guesses. Check them, and change what’s wrong.' : item.ai === 'limit' ? 'The AI has reached its limit for today, so please fill these in yourself.' : 'The AI couldn’t help this time, so please fill these in yourself.'}{' '}
         You only do this once for this machine.

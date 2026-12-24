@@ -10,6 +10,7 @@ import random
 import re
 import secrets
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -21,7 +22,7 @@ from .sheet import SHEETS, Invalid
 from .store import KEEP_SECONDS, Conflict, NotFound, Store, now
 
 COOKIE = "__Host-lab"
-LABS_PER_DAY, LABS_PER_NETWORK, FILES_PER_LAB = 1000, 15, 15
+LABS_PER_DAY, LABS_PER_NETWORK, FILES_PER_LAB = 1000, 60, 15
 STUCK_AFTER = timedelta(minutes=4)
 MAX_BYTES = 1_000_000
 COLUMNS = [ID, *(column.name for column in SHEETS["samples"])]
@@ -180,11 +181,13 @@ def _state(store, _s3, me, _body, _query):
     with ThreadPoolExecutor(4) as pool:
         jobs = [
             pool.submit(store.rows, lab, "samples"),
-            pool.submit(store.waiting, lab),
+            pool.submit(store.changes, lab),
             pool.submit(store.imports, lab),
             pool.submit(store.machines, lab),
         ]
-        rows, waiting, imports, machines = (job.result() for job in jobs)
+        rows, changes, imports, machines = (job.result() for job in jobs)
+    waiting = store.waiting(lab, changes=changes)
+    decided = Counter((change["source"], change["status"]) for change in changes)
     return {
         "name": me["name"],
         "columns": COLUMNS,
@@ -194,7 +197,12 @@ def _state(store, _s3, me, _body, _query):
         ],
         "waiting": waiting,
         "units": {column: list(units) for column, units in UNITS.items()},
-        "imports": [_show_import(item) for item in imports if not item.get("dismissed")],
+        "imports": [
+            _show_import(item)
+            | {what: decided[f"import:{item['id']}", what] for what in ("approved", "declined")}
+            for item in imports
+            if not item.get("dismissed")
+        ],
         "machines": [
             {
                 "id": m["id"],

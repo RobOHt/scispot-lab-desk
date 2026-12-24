@@ -90,11 +90,11 @@ class Store:
     def changes(self, lab: str, limit: int = 20_000) -> list[dict]:
         return self._all(f"LAB#{lab}#CHANGES", "CHANGE#", limit)
 
-    def waiting(self, lab: str, sheet: str = "samples") -> list[dict]:
+    def waiting(self, lab: str, sheet: str = "samples", changes: list[dict] | None = None) -> list[dict]:
         """Open suggestions, compared with each record as it is now, not as it was when the file came in."""
         rows = {row["rowId"]: row for row in self.rows(lab, sheet)}
         found = []
-        for change in self.changes(lab):
+        for change in changes if changes is not None else self.changes(lab):
             if change["status"] != "pending" or change["sheet"] != sheet:
                 continue
             row = rows.get(change["rowId"])

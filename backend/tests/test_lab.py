@@ -356,7 +356,11 @@ def test_from_an_odd_file_to_a_saved_sample_and_no_ai_the_second_time(lab, monke
     assert len(state["rows"]) == 12
     decided = {"approve": True, "items": [{"id": change["id"], "seen": 0}]}
     assert lab("POST", "/api/changes", decided)[1] == {"done": 1, "blocked": []}
-    assert len(lab("GET", "/api/state")[1]["rows"]) == 13
+    state = lab("GET", "/api/state")[1]
+    assert len(state["rows"]) == 13 and (
+        state["imports"][0]["approved"],
+        state["imports"][0]["declined"],
+    ) == (1, 0)
     assert lab("POST", "/api/changes", decided)[1]["done"] == 0
 
     monkeypatch.setattr(ai, "_ask", lambda question: pytest.fail("the AI was asked again"))

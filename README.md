@@ -10,7 +10,7 @@ Live: https://d3pyc6pyta1am5.cloudfront.net (opens a private practice lab, no ac
 4. When a file contradicts itself, such as one sample with two results, you choose which line is right.
 5. Every change waits for approval. Nothing is saved before that.
 
-![The AI explains a machine's odd names](docs/questions.png)
+![Checking one file: choices first, then changes to approve](docs/check.png)
 
 It is a small independent project. It isn't connected to Scispot, and all samples are made up.
 
@@ -36,6 +36,7 @@ React and Next.js (static files on CloudFront), Python on Lambda, OpenTofu for e
 uv run pytest                      # rules, races, redelivery, sign-in, limits
 cd web && npx vitest run           # 1,000 sets of made up files: varied, never the same
 uv run python scripts/live_check.py    # the real AWS services, end to end
+node scripts/browser_check.mjs <url>   # the live site, on a computer and a phone screen
 ```
 
 The queue and search tests need RabbitMQ and OpenSearch running locally, and are skipped otherwise.
